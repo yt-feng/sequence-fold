@@ -2,7 +2,7 @@
 
 A Python build tool for publishing incremental document snapshots. A release reads a list of HTTP resources, applies a project-specific adapter and publishes a verified versioned dataset to an object gateway.
 
-The transport checks public addresses and robots policies, spaces requests per origin, limits response size and keeps a bounded frontier. The adapter defines the initial URLs, folds response metadata into records, proposes related URLs, and serializes the output. A failed build leaves the previous pointer in place. The scheduled publication ledger records only a date and the SHA-256 of the release manifest.
+The transport checks public addresses and robots policies, spaces requests per origin, limits response size and keeps a bounded frontier. Robots delays apply after the policy request as well as between documents. Waiting origins release their worker slot. If a delay outlasts the available interval, the adapter receives the unfinished documents for a later build. The adapter defines the initial URLs, folds response metadata into records, proposes related URLs, and serializes the output. A failed build leaves the previous pointer in place. The scheduled publication ledger records only a date and the SHA-256 of the release manifest.
 
 ## Usage
 

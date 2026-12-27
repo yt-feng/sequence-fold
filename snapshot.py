@@ -1,5 +1,7 @@
 """Paced HTTP snapshots. Public HTTP(S) resources only."""
 from collections import defaultdict,deque
+from dataclasses import dataclass
+from heapq import heappop,heappush
 from concurrent.futures import ThreadPoolExecutor,wait,FIRST_COMPLETED
 from urllib.parse import urlsplit,urljoin
 import os,time,socket,ipaddress,requests,json,re,hashlib,tempfile,zipfile,sys,datetime
@@ -36,10 +38,16 @@ def retrieve(url,cap=3000000,delay=9):
     if len(buf)>cap:return url,413,b''
    return url,200,bytes(buf)
  return url,310,b''
+@dataclass(frozen=True)
+class Deferred:
+ ready:float
+
 class Client:
  def __init__(self,pace=1.25):
   self.policy={}; self.next={}; self.locks=defaultdict(Lock);self.pace=pace
- def fetch(self,url):
+ def step(self,url):
+  return self.fetch(url,defer=True)
+ def fetch(self,url,defer=False):
   base=transport(url);host=origin(url)
   try:
    with self.locks[host]:
@@ -49,12 +57,17 @@ class Client:
       rules=RobotFileParser();rules.parse(raw.decode(errors='ignore').splitlines());self.policy[base]=rules
      elif status in (404,410):self.policy[base]=True
      else:self.policy[base]=False
-     self.next[host]=time.monotonic()+self.pace
+     policy=self.policy[base]
+     delay=(policy.crawl_delay('SequenceFold') or 0) if isinstance(policy,RobotFileParser) else 0
+     self.next[host]=time.monotonic()+max(self.pace,delay)
     policy=self.policy[base]
     if not policy or (policy is not True and not policy.can_fetch('SequenceFold',url)):return url,403,b''
     gap=max(self.pace,(policy.crawl_delay('SequenceFold') or 0) if policy is not True else 0)
-    if gap>20:return url,429,b''
-    time.sleep(max(0,self.next.get(host,0)-time.monotonic()))
+    if gap>300:return url,429,b''
+    ready=self.next.get(host,0)
+    delay=ready-time.monotonic()
+    if defer and delay>0:return Deferred(ready)
+    if delay>0:time.sleep(delay)
     try:
      dest,status,b=retrieve(url)
      if status==429:self.policy[base]=False
@@ -96,17 +109,37 @@ def collect(plan,fold,client,budget=3000,seconds=780,workers=32):
    todo[domain].append(item)
  add(plan)
  count=success=0;deadline=time.monotonic()+seconds
+ delayed=[];step=getattr(client,'step',client.fetch)
  with ThreadPoolExecutor(max_workers=workers) as pool:
   pending={}
-  while pending or waiting:
-   while len(pending)<workers and waiting and count<budget and time.monotonic()<deadline:
+  while pending or waiting or delayed:
+   now=time.monotonic()
+   while delayed and delayed[0][0]<=now:
+    _,domain=heappop(delayed)
+    waiting.append(domain)
+   while len(pending)<workers and waiting and count+len(pending)<budget and time.monotonic()<deadline:
     domain=waiting.popleft();item=todo[domain].popleft();active.add(domain)
-    pending[pool.submit(client.fetch,item['url'])]=(domain,item);count+=1
-   if not pending:break
-   for future in wait(pending,return_when=FIRST_COMPLETED).done:
+    pending[pool.submit(step,item['url'])]=(domain,item)
+   if not pending:
+    if not delayed or count>=budget or delayed[0][0]>=deadline:break
+    # Preserve a remote wait in the frontier once useful concurrent work has drained.
+    delay=max(0,delayed[0][0]-time.monotonic())
+    if success and delay>15:break
+    time.sleep(delay)
+    continue
+   timeout=None
+   if delayed and len(pending)<workers and count+len(pending)<budget and delayed[0][0]<deadline:
+    timeout=max(0,delayed[0][0]-time.monotonic())
+   for future in wait(pending,timeout=timeout,return_when=FIRST_COMPLETED).done:
     domain,item=pending.pop(future)
-    url,status,body=future.result()
-    success+=status==200
+    result=future.result()
+    if isinstance(result,Deferred):
+     todo[domain].appendleft(item)
+     heappush(delayed,(result.ready,domain))
+     active.remove(domain)
+     continue
+    url,status,body=result
+    count+=1;success+=status==200
     add(fold(item,url,status,body) or [])
     active.remove(domain)
     if todo[domain]:waiting.append(domain)
