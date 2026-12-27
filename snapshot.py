@@ -24,7 +24,11 @@ def allowed(url):
 def transport(key):
  o=urlsplit(key);return o.scheme+'://'+o.netloc
 def origin(key):return (urlsplit(key).hostname or '').removeprefix('www.')
-def retrieve(url,cap=3000000,delay=9):
+DEFAULT_BYTES=3000000
+MAX_BYTES=12000000
+def response_limit(value):
+ return min(MAX_BYTES,value) if type(value) is int and value>0 else DEFAULT_BYTES
+def retrieve(url,cap=DEFAULT_BYTES,delay=9):
  for _ in range(5):
   if not allowed(url):return url,0,b''
   with requests.get(url,headers={'User-Agent':AGENT,'Accept':'text/html,application/xml,application/json,application/rss+xml,*/*;q=0.2'},timeout=(4,delay),allow_redirects=False,stream=True) as r:
@@ -47,7 +51,9 @@ class Client:
   self.policy={}; self.next={}; self.locks=defaultdict(Lock);self.pace=pace
  def step(self,url):
   return self.fetch(url,defer=True)
- def fetch(self,url,defer=False):
+ def step_task(self,item):
+  return self.fetch(item['url'],defer=True,cap=response_limit(item.get('max_bytes')))
+ def fetch(self,url,defer=False,cap=DEFAULT_BYTES):
   base=transport(url);host=origin(url)
   try:
    with self.locks[host]:
@@ -69,7 +75,7 @@ class Client:
     if defer and delay>0:return Deferred(ready)
     if delay>0:time.sleep(delay)
     try:
-     dest,status,b=retrieve(url)
+     dest,status,b=retrieve(url,response_limit(cap))
      if status==429:self.policy[base]=False
      return dest,status,b
     finally:self.next[host]=time.monotonic()+gap
@@ -110,6 +116,7 @@ def collect(plan,fold,client,budget=3000,seconds=780,workers=32):
  add(plan)
  count=success=0;deadline=time.monotonic()+seconds
  delayed=[];step=getattr(client,'step',client.fetch)
+ sized=getattr(client,'step_task',None)
  with ThreadPoolExecutor(max_workers=workers) as pool:
   pending={}
   while pending or waiting or delayed:
@@ -119,7 +126,8 @@ def collect(plan,fold,client,budget=3000,seconds=780,workers=32):
     waiting.append(domain)
    while len(pending)<workers and waiting and count+len(pending)<budget and time.monotonic()<deadline:
     domain=waiting.popleft();item=todo[domain].popleft();active.add(domain)
-    pending[pool.submit(step,item['url'])]=(domain,item)
+    run=sized if sized and 'max_bytes' in item else step
+    pending[pool.submit(run,item if run is sized else item['url'])]=(domain,item)
    if not pending:
     if not delayed or count>=budget or delayed[0][0]>=deadline:break
     # Preserve a remote wait in the frontier once useful concurrent work has drained.

@@ -58,3 +58,31 @@ class TestScheduling(unittest.TestCase):
   plan=[dict(url='https://example.org/slow'),dict(url='https://example.org/same'),dict(url='https://example.net/done')]
   result=collect(plan,lambda *args:[],Fake(),workers=1,budget=4,seconds=1)
   self.assertEqual(result,dict(requested=1,ok=1,pending=plan[:2]))
+
+class TestDocumentLimits(unittest.TestCase):
+ def test_bounds(self):
+  from snapshot import response_limit
+  self.assertEqual(response_limit(99),99)
+  self.assertEqual(response_limit(100000000),12000000)
+  for v in (None,True,-1,0,1.1,'1000'):
+   self.assertEqual(response_limit(v),3000000)
+ @patch('snapshot.retrieve',return_value=('https://example.org/doc',200,b'content'))
+ def test_per_item_limits(self,get):
+  client=Client(pace=0)
+  base='https://example.org'
+  items=[dict(url=base+'/large',max_bytes=7000000),dict(url=base+'/small')]
+  result=collect(items,lambda *args:[],client)
+  self.assertEqual(result['ok'],2)
+  self.assertEqual([c.args[1] for c in get.call_args_list],[540000,7000000,3000000])
+ @patch('snapshot.allowed',return_value=True)
+ @patch('snapshot.requests.get')
+ def test_decoded_bytes_are_bounded(self,get,allowed):
+  from snapshot import retrieve
+  response=get.return_value.__enter__.return_value
+  response.is_redirect=False
+  response.status_code=200
+  response.headers={'content-type':'text/plain'}
+  response.iter_content.return_value=[b'abc',b'def']
+  u='https://example.org/item'
+  self.assertEqual(retrieve(u,6),(u,200,b'abcdef'))
+  self.assertEqual(retrieve(u,5),(u,413,b''))

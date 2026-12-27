@@ -6,6 +6,6 @@ The transport checks public addresses and robots policies, spaces requests per o
 
 ## Usage
 
-Run Python 3.11+ with requests installed. Execute `python3 -m unittest discover` for the offline suite. Use `collect(plan, fold, Client())` with task dictionaries containing a URL. The callback takes a task, resolved URL, HTTP status and response bytes. Return a list of additional task dictionaries or an empty list.
+Run Python 3.11+ with requests installed. Execute `python3 -m unittest discover` for the offline suite. Use `collect(plan, fold, Client())` with task dictionaries containing a URL. Each task can set a positive integer `max_bytes` for the decoded response. The default is 3,000,000 bytes and the upper bound is 12,000,000 bytes. The separate robots limit stays unchanged. The callback takes a task, resolved URL, HTTP status and response bytes. Return a list of additional task dictionaries or an empty list.
 
 For deployment, configure STORE_URL, STORE_TOKEN and ADAPTER_SHA256 as protected secrets. Supply a trusted adapter package with a pinned SHA-256 at `packages/<digest>.zip`. Its adapter.py exports begin(store), consume(task,url,status,bytes), finish(stats), limit and deadline. The gateway must implement GET and PUT with an atomic current marker. Only maintainers should change the adapter pin. No external contributions or user input trigger the publication job. Output paths, adapter, payloads and logs from target websites are not included in the public ledger.
