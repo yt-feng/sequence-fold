@@ -22,3 +22,128 @@ def allowed(url):
 def transport(key):
  o=urlsplit(key);return o.scheme+'://'+o.netloc
 def origin(key):return (urlsplit(key).hostname or '').removeprefix('www.')
+def retrieve(url,cap=3000000,delay=9):
+ for _ in range(5):
+  if not allowed(url):return url,0,b''
+  with requests.get(url,headers={'User-Agent':AGENT,'Accept':'text/html,application/xml,application/json,application/rss+xml,*/*;q=0.2'},timeout=(4,delay),allow_redirects=False,stream=True) as r:
+   if r.is_redirect:
+    url=urljoin(url,r.headers['location']);continue
+   if r.status_code!=200:return url,r.status_code,b''
+   if re.match(r'image/|video/|audio/|application/(zip|octet-stream|pdf)',r.headers.get('content-type',''),re.I):return url,415,b''
+   buf=bytearray()
+   for blk in r.iter_content(32768):
+    buf.extend(blk)
+    if len(buf)>cap:return url,413,b''
+   return url,200,bytes(buf)
+ return url,310,b''
+class Client:
+ def __init__(self,pace=1.25):
+  self.policy={}; self.next={}; self.locks=defaultdict(Lock);self.pace=pace
+ def fetch(self,url):
+  base=transport(url);host=origin(url)
+  try:
+   with self.locks[host]:
+    if base not in self.policy:
+     _,status,raw=retrieve(base+'/robots.txt',540000,6)
+     if status==200:
+      rules=RobotFileParser();rules.parse(raw.decode(errors='ignore').splitlines());self.policy[base]=rules
+     elif status in (404,410):self.policy[base]=True
+     else:self.policy[base]=False
+     self.next[host]=time.monotonic()+self.pace
+    policy=self.policy[base]
+    if not policy or (policy is not True and not policy.can_fetch('SequenceFold',url)):return url,403,b''
+    gap=max(self.pace,(policy.crawl_delay('SequenceFold') or 0) if policy is not True else 0)
+    if gap>20:return url,429,b''
+    time.sleep(max(0,self.next.get(host,0)-time.monotonic()))
+    try:
+     dest,status,b=retrieve(url)
+     if status==429:self.policy[base]=False
+     return dest,status,b
+    finally:self.next[host]=time.monotonic()+gap
+  except Exception:return url,0,b''
+class Storage:
+ def __init__(self,url,token):
+  self.url=url.rstrip('/')+'/'
+  self.token=token
+  if not self.url.startswith('https://'):raise ValueError('HTTPS required')
+ def request(self,key,content=None,optional=False):
+  if not re.fullmatch('[a-zA-Z0-9_./-]+',key) or '..' in key:raise ValueError('Bad object key')
+  for i in range(5):
+   try:
+    r=requests.request('GET' if content is None else 'PUT',self.url+key,headers={'Authorization':'Bearer '+self.token,'Content-Type':'application/octet-stream'},data=content,allow_redirects=False,timeout=(10,90))
+    if r.status_code==404 and optional:return None
+    if r.status_code in (200,201,204):return r.content
+   except requests.RequestException:pass
+   time.sleep(1.5**i)
+  raise RuntimeError("Object transport failed")
+ def publish(self,k,v):
+  h=hashlib.sha256(v).hexdigest()
+  self.request(k,v)
+  if hashlib.sha256(self.request(k)).hexdigest()!=h:raise ValueError('readback mismatch')
+  return h
+
+def collect(plan,fold,client,budget=3000,seconds=780,workers=32):
+ """Bounded breadth-first crawl. Parser receives (task,url,status,body); returns follow-up tasks."""
+ todo=defaultdict(deque);waiting=deque();active=set();seen=set()
+ def add(tasks):
+  for item in tasks:
+   url=item['url']
+   try:domain=origin(url)
+   except (ValueError,TypeError):continue
+   if not domain or url in seen or len(seen)>=budget*4:continue
+   seen.add(url)
+   if not todo[domain] and domain not in active:waiting.append(domain)
+   todo[domain].append(item)
+ add(plan)
+ count=success=0;deadline=time.monotonic()+seconds
+ with ThreadPoolExecutor(max_workers=workers) as pool:
+  pending={}
+  while pending or waiting:
+   while len(pending)<workers and waiting and count<budget and time.monotonic()<deadline:
+    domain=waiting.popleft();item=todo[domain].popleft();active.add(domain)
+    pending[pool.submit(client.fetch,item['url'])]=(domain,item);count+=1
+   if not pending:break
+   for future in wait(pending,return_when=FIRST_COMPLETED).done:
+    domain,item=pending.pop(future)
+    url,status,body=future.result()
+    success+=status==200
+    add(fold(item,url,status,body) or [])
+    active.remove(domain)
+    if todo[domain]:waiting.append(domain)
+ return {'requested':count,'ok':success,'pending':[x for queue in todo.values() for x in queue]}
+
+def build(adapter,store):
+ plan=adapter.begin(store)
+ stats=collect(plan,adapter.consume,Client(),budget=min(5000,adapter.limit),seconds=min(1100,adapter.deadline),workers=40)
+ if not stats['ok']:raise RuntimeError('empty input')
+ revision,files=adapter.finish(stats)
+ if not re.fullmatch('[0-9T-]+',revision):raise ValueError('bad revision')
+ digests={}
+ for key,buf in files.items():
+  digests[key]=store.publish('versions/'+revision+'/'+key,buf)
+ receipt=json.dumps({'revision':revision,'digests':digests},sort_keys=True,separators=(',',':')).encode()
+ store.publish('current',receipt)
+ return hashlib.sha256(receipt).hexdigest()
+def install(bundle,digest,dest):
+ if not re.fullmatch('[a-f0-9]{64}',digest) or hashlib.sha256(bundle).hexdigest()!=digest:raise ValueError('adapter verification failed')
+ import io
+ with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+  for item in archive.infolist():
+   if '..' in item.filename or item.filename.startswith('/') or '\\' in item.filename:raise ValueError('unexpected path')
+  archive.extractall(dest)
+def release():
+ store=Storage(os.environ['STORE_URL'],os.environ['STORE_TOKEN'])
+ digest=os.environ['ADAPTER_SHA256']
+ with tempfile.TemporaryDirectory() as home:
+  install(store.request('packages/'+digest+'.zip'),digest,home)
+  sys.path.insert(0,home)
+  import adapter
+  receipt=build(adapter,store)
+  Path('receipt.txt').write_text(datetime.datetime.now(datetime.timezone.utc).date().isoformat()+' '+receipt+'\n')
+if __name__=='__main__':
+ try:release()
+ except Exception as exc:
+  print('Snapshot build failed:',type(exc).__name__)
+  sys.exit(1)
+ print('Snapshot published. Integrity checks passed.')
+
