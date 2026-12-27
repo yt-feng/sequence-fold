@@ -2,7 +2,7 @@ name: Publish
 on:
   workflow_dispatch:
   schedule:
-    - cron: '37 22 * * *'
+    - cron: '37 3,22 * * *'
 permissions:
   contents: read
 concurrency:
@@ -19,11 +19,28 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         persist-credentials: false
+        fetch-depth: 0
+    - name: Check scheduled publication ledger
+      id: window
+      run: |
+        due=true
+        if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+          last=$(git log -1 --format=%ct -- receipts.sha256)
+          now=$(date -u +%s)
+          start=$(( (now - 43200) / 86400 * 86400 + 43200 ))
+          if [[ -n "$last" && "$last" -ge "$start" ]]; then
+            due=false
+          fi
+        fi
+        echo "due=$due" >> "$GITHUB_OUTPUT"
     - name: Install dependencies
+      if: steps.window.outputs.due == 'true'
       run: python3 -m pip install -q requests==2.32.5 beautifulsoup4==4.14.3 lxml==6.0.2
     - name: Run checks
+      if: steps.window.outputs.due == 'true'
       run: python3 -m unittest discover
     - name: Build, publish and verify snapshot
+      if: steps.window.outputs.due == 'true'
       id: release
       env:
         STORE_URL: ${{ secrets.STORE_URL }}
@@ -35,7 +52,7 @@ jobs:
         echo "receipt=$(head -n 1 receipt.txt)" >> "$GITHUB_OUTPUT"
   ledger:
     needs: build
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && needs.build.outputs.receipt != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:

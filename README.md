@@ -4,6 +4,8 @@ A Python build tool for publishing incremental document snapshots. A release rea
 
 The transport checks public addresses and robots policies, spaces requests per origin, limits response size and keeps a bounded frontier. Robots delays apply after the policy request as well as between documents. Waiting origins release their worker slot. If a delay outlasts the available interval, the adapter receives the unfinished documents for a later build. The adapter defines the initial URLs, folds response metadata into records, proposes related URLs, and serializes the output. A failed build leaves the previous pointer in place. The scheduled publication ledger records only a date and the SHA-256 of the release manifest.
 
+The daily publication cycle starts at 12:00 UTC. A scheduled run at 22:37 UTC has a recovery window at 03:37 UTC the following day. The second run skips publication when a scheduled receipt has already been committed during the cycle. Manual runs can still publish at any time.
+
 ## Usage
 
 Run Python 3.11+ with requests installed. Execute `python3 -m unittest discover` for the offline suite. Use `collect(plan, fold, Client())` with task dictionaries containing a URL. Each task can set a positive integer `max_bytes` for the decoded response. The default is 3,000,000 bytes and the upper bound is 12,000,000 bytes. The separate robots limit stays unchanged. The callback takes a task, resolved URL, HTTP status and response bytes. Return a list of additional task dictionaries or an empty list.
