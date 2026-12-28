@@ -86,3 +86,38 @@ class TestDocumentLimits(unittest.TestCase):
   u='https://example.org/item'
   self.assertEqual(retrieve(u,6),(u,200,b'abcdef'))
   self.assertEqual(retrieve(u,5),(u,413,b''))
+
+ @patch('snapshot.allowed',return_value=True)
+ @patch('snapshot.requests.get')
+ def test_digest_only_stream(self,get,allowed):
+  import hashlib
+  from snapshot import retrieve
+  response=get.return_value.__enter__.return_value
+  response.is_redirect=False
+  response.status_code=200
+  response.headers={'content-type':'Application/PDF; version=1.7'}
+  data=b'%PDF-1.7'
+  response.iter_content.return_value=[data[:2],data[2:]]
+  u='https://example.org/document'
+  self.assertEqual(retrieve(u),(u,415,b''))
+  self.assertEqual(retrieve(u,8,digest_only=True),(u,200,hashlib.sha256(data).hexdigest().encode()))
+  self.assertEqual(retrieve(u,7,digest_only=True),(u,413,b''))
+  for body in (b'',b'%',b'%PDF-',b'<html>'):
+   response.iter_content.return_value=[body]
+   self.assertEqual(retrieve(u,digest_only=True),(u,415,b''))
+  response.headers={'content-type':'text/html'}
+  response.iter_content.return_value=[data]
+  self.assertEqual(retrieve(u,digest_only=True),(u,415,b''))
+
+ @patch('snapshot.retrieve')
+ def test_digest_option_and_policy(self,get):
+  u='https://example.org'
+  get.side_effect=[(u+'/robots.txt',200,b'User-agent: *\nDisallow: /internal'),
+                   (u+'/a',200,b'0'*64),(u+'/b',200,b'text')]
+  tasks=[dict(url=u+'/internal',digest_only=True),dict(url=u+'/a',digest_only=True),
+         dict(url=u+'/b',digest_only='false',max_bytes=4)]
+  results=[]
+  collect(tasks,lambda t,url,status,body:results.append((status,body)),Client(pace=0))
+  self.assertEqual(results,[(403,b''),(200,b'0'*64),(200,b'text')])
+  self.assertEqual([call.kwargs.get('digest_only') for call in get.call_args_list],[None,True,False])
+  self.assertEqual(get.call_args_list[0].args[1],540000)

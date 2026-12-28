@@ -28,14 +28,27 @@ DEFAULT_BYTES=3000000
 MAX_BYTES=12000000
 def response_limit(value):
  return min(MAX_BYTES,value) if type(value) is int and value>0 else DEFAULT_BYTES
-def retrieve(url,cap=DEFAULT_BYTES,delay=9):
+def retrieve(url,cap=DEFAULT_BYTES,delay=9,digest_only=False):
+ accept='application/pdf' if digest_only else 'text/html,application/xml,application/json,application/rss+xml,*/*;q=0.2'
  for _ in range(5):
   if not allowed(url):return url,0,b''
-  with requests.get(url,headers={'User-Agent':AGENT,'Accept':'text/html,application/xml,application/json,application/rss+xml,*/*;q=0.2'},timeout=(4,delay),allow_redirects=False,stream=True) as r:
+  with requests.get(url,headers={'User-Agent':AGENT,'Accept':accept},timeout=(4,delay),allow_redirects=False,stream=True) as r:
    if r.is_redirect:
     url=urljoin(url,r.headers['location']);continue
    if r.status_code!=200:return url,r.status_code,b''
-   if re.match(r'image/|video/|audio/|application/(zip|octet-stream|pdf)',r.headers.get('content-type',''),re.I):return url,415,b''
+   mime=r.headers.get('content-type','').split(';',1)[0].strip().lower()
+   if digest_only:
+    if mime!='application/pdf':return url,415,b''
+    sha=hashlib.sha256();prefix=b'';total=0
+    for blk in r.iter_content(32768):
+     total+=len(blk)
+     if total>cap:return url,413,b''
+     prefix+=blk[:5-len(prefix)]
+     if not b'%PDF-'.startswith(prefix):return url,415,b''
+     sha.update(blk)
+    if prefix!=b'%PDF-' or total<=5:return url,415,b''
+    return url,200,sha.hexdigest().encode('ascii')
+   if re.match(r'image/|video/|audio/|application/(zip|octet-stream|pdf)',mime):return url,415,b''
    buf=bytearray()
    for blk in r.iter_content(32768):
     buf.extend(blk)
@@ -52,8 +65,8 @@ class Client:
  def step(self,url):
   return self.fetch(url,defer=True)
  def step_task(self,item):
-  return self.fetch(item['url'],defer=True,cap=response_limit(item.get('max_bytes')))
- def fetch(self,url,defer=False,cap=DEFAULT_BYTES):
+  return self.fetch(item['url'],defer=True,cap=response_limit(item.get('max_bytes')),digest_only=item.get('digest_only') is True)
+ def fetch(self,url,defer=False,cap=DEFAULT_BYTES,digest_only=False):
   base=transport(url);host=origin(url)
   try:
    with self.locks[host]:
@@ -75,7 +88,7 @@ class Client:
     if defer and delay>0:return Deferred(ready)
     if delay>0:time.sleep(delay)
     try:
-     dest,status,b=retrieve(url,response_limit(cap))
+     dest,status,b=retrieve(url,response_limit(cap),digest_only=digest_only)
      if status==429:self.policy[base]=False
      return dest,status,b
     finally:self.next[host]=time.monotonic()+gap
@@ -126,7 +139,7 @@ def collect(plan,fold,client,budget=3000,seconds=780,workers=32):
     waiting.append(domain)
    while len(pending)<workers and waiting and count+len(pending)<budget and time.monotonic()<deadline:
     domain=waiting.popleft();item=todo[domain].popleft();active.add(domain)
-    run=sized if sized and 'max_bytes' in item else step
+    run=sized if sized and ('max_bytes' in item or item.get('digest_only') is True) else step
     pending[pool.submit(run,item if run is sized else item['url'])]=(domain,item)
    if not pending:
     if not delayed or count>=budget or delayed[0][0]>=deadline:break
