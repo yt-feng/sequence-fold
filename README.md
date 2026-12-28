@@ -4,7 +4,7 @@ A Python build tool for publishing incremental document snapshots. A release rea
 
 The transport checks public addresses and robots policies, spaces requests per origin, limits response size and keeps a bounded frontier. Robots delays apply after the policy request as well as between documents. Waiting origins release their worker slot. If a delay outlasts the available interval, the adapter receives the unfinished documents for a later build. The adapter defines the initial URLs, folds response metadata into records, proposes related URLs, and serializes the output. A failed build leaves the previous pointer in place. The scheduled publication ledger records only a date and the SHA-256 of the release manifest.
 
-The daily publication cycle starts at 12:00 UTC. A scheduled run at 22:37 UTC has a recovery window at 03:37 UTC the following day. The second run skips publication when a scheduled receipt has already been committed during the cycle. Manual runs can still publish at any time.
+The daily publication cycle starts at 12:00 UTC. Publication is scheduled for 22:37 UTC. Recovery checks follow at 03:37, 05:17 and 09:43 UTC the next day. Each check reads the latest ledger on the default branch. Once a scheduled receipt has been committed in this cycle, subsequent checks skip the build. Manual runs can still publish at any time.
 
 ## Usage
 
