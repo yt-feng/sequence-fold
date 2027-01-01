@@ -8,7 +8,8 @@ import os,time,socket,ipaddress,requests,json,re,hashlib,tempfile,zipfile,sys,da
 from pathlib import Path
 from urllib.robotparser import RobotFileParser
 from functools import lru_cache
-from threading import Lock
+from threading import Lock,BoundedSemaphore
+import subprocess,importlib.util
 AGENT="SequenceFold/1.0 (public document indexing)"
 @lru_cache(maxsize=10000)
 def public_host(host):
@@ -28,15 +29,80 @@ DEFAULT_BYTES=3000000
 MAX_BYTES=12000000
 def response_limit(value):
  return min(MAX_BYTES,value) if type(value) is int and value>0 else DEFAULT_BYTES
-def retrieve(url,cap=DEFAULT_BYTES,delay=9,digest_only=False):
- accept='application/pdf' if digest_only else 'text/html,application/xml,application/json,application/rss+xml,*/*;q=0.2'
+MAX_PDF_BYTES=32000000
+# Put a hard ceiling on concurrent document readers independently of the
+# HTTP pool. A page selection is explicit and uses one-based indices.
+pdf_slots=BoundedSemaphore(2)
+def selection(value):
+ if not isinstance(value,(list,tuple)) or not 1<=len(value)<=40:return ()
+ if any(type(n) is not int or not 1<=n<=512 for n in value):return ()
+ return tuple(sorted(set(value)))
+def pdf_limit(value):
+ return min(MAX_PDF_BYTES,value) if type(value)is int and value>0 else DEFAULT_BYTES
+PDF_CHILD=r"""
+import io,json,logging,sys
+logging.disable(logging.CRITICAL)
+if sys.platform.startswith('linux'):
+ import resource
+ resource.setrlimit(resource.RLIMIT_CPU,(14,14))
+ resource.setrlimit(resource.RLIMIT_AS,(768*1024**2,768*1024**2))
+ resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+sys.path.insert(0,sys.argv[1])
+from pypdf import PdfReader
+doc=PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+if doc.is_encrypted:sys.exit(2)
+pages=[]
+size=len(doc.pages)
+if not 1<=size<=1024:sys.exit(2)
+for num in json.loads(sys.argv[2]):
+ if num<=size:
+  text=doc.pages[num-1].extract_text()
+  if len(text)>160000:sys.exit(3)
+  pages.append([num,text])
+out=json.dumps(dict(count=size,pages=pages),ensure_ascii=False).encode('utf8')
+if len(out)>2400000:sys.exit(3)
+sys.stdout.buffer.write(out)
+"""
+def page_text(data,pages):
+ """Extract bounded text in an isolated interpreter with a clean environment."""
+ pages=selection(pages)
+ if not pages or not data.startswith(b'%PDF-')or len(data)>MAX_PDF_BYTES:return 415,b''
+ try:
+  spec=importlib.util.find_spec('pypdf')
+  if not spec or not spec.origin:return 415,b''
+  args=[sys.executable,'-I','-B','-c',PDF_CHILD,str(Path(spec.origin).resolve().parents[1]),json.dumps(pages)]
+  with pdf_slots,tempfile.TemporaryDirectory() as directory:
+   run=subprocess.run(args,cwd=directory,env={},input=data,stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,timeout=22,check=False)
+  if run.returncode==3:return 413,b''
+  if run.returncode or len(run.stdout)>2400000:return 422,b''
+  doc=json.loads(run.stdout)
+  doc['sha256']=hashlib.sha256(data).hexdigest()
+  return 200,json.dumps(doc,ensure_ascii=False,separators=(',',':')).encode()
+ except (ValueError,OSError,TypeError,subprocess.TimeoutExpired):return 422,b''
+def retrieve(url,cap=DEFAULT_BYTES,delay=9,digest_only=False,pdf_pages=None):
+ if pdf_pages is not None:
+  if digest_only or not selection(pdf_pages):return url,415,b''
+  cap=pdf_limit(cap)
+ accept='application/pdf' if digest_only or pdf_pages is not None else 'text/html,application/xml,application/json,application/rss+xml,*/*;q=0.2'
  for _ in range(5):
   if not allowed(url):return url,0,b''
   with requests.get(url,headers={'User-Agent':AGENT,'Accept':accept},timeout=(4,delay),allow_redirects=False,stream=True) as r:
    if r.is_redirect:
+    # A selected PDF must be available at the URL whose policy was checked.
+    if pdf_pages is not None:return url,310,b''
     url=urljoin(url,r.headers['location']);continue
    if r.status_code!=200:return url,r.status_code,b''
    mime=r.headers.get('content-type','').split(';',1)[0].strip().lower()
+   if pdf_pages is not None:
+    if mime!='application/pdf':return url,415,b''
+    buf=bytearray()
+    for blk in r.iter_content(32768):
+     if len(buf)+len(blk)>cap:return url,413,b''
+     buf.extend(blk)
+     if len(buf)>=5 and buf[:5]!=b'%PDF-':return url,415,b''
+    code,body=page_text(bytes(buf),pdf_pages)
+    return url,code,body
    if digest_only:
     if mime!='application/pdf':return url,415,b''
     sha=hashlib.sha256();prefix=b'';total=0
@@ -65,8 +131,11 @@ class Client:
  def step(self,url):
   return self.fetch(url,defer=True)
  def step_task(self,item):
-  return self.fetch(item['url'],defer=True,cap=response_limit(item.get('max_bytes')),digest_only=item.get('digest_only') is True)
- def fetch(self,url,defer=False,cap=DEFAULT_BYTES,digest_only=False):
+  pages=item.get('pdf_pages')
+  if 'pdf_pages' in item and (not selection(pages) or item.get('digest_only') is True):return item['url'],415,b''
+  limit=pdf_limit if pages is not None else response_limit
+  return self.fetch(item['url'],defer=True,cap=limit(item.get('max_bytes')),digest_only=item.get('digest_only') is True,pdf_pages=pages)
+ def fetch(self,url,defer=False,cap=DEFAULT_BYTES,digest_only=False,pdf_pages=None):
   base=transport(url);host=origin(url)
   try:
    with self.locks[host]:
@@ -88,7 +157,9 @@ class Client:
     if defer and delay>0:return Deferred(ready)
     if delay>0:time.sleep(delay)
     try:
-     dest,status,b=retrieve(url,response_limit(cap),digest_only=digest_only)
+     if pdf_pages is not None:
+      dest,status,b=retrieve(url,pdf_limit(cap),delay=24,pdf_pages=pdf_pages)
+     else:dest,status,b=retrieve(url,response_limit(cap),digest_only=digest_only)
      if status==429:self.policy[base]=False
      return dest,status,b
     finally:self.next[host]=time.monotonic()+gap
@@ -139,7 +210,7 @@ def collect(plan,fold,client,budget=3000,seconds=780,workers=32):
     waiting.append(domain)
    while len(pending)<workers and waiting and count+len(pending)<budget and time.monotonic()<deadline:
     domain=waiting.popleft();item=todo[domain].popleft();active.add(domain)
-    run=sized if sized and ('max_bytes' in item or item.get('digest_only') is True) else step
+    run=sized if sized and ('max_bytes' in item or 'pdf_pages' in item or item.get('digest_only') is True) else step
     pending[pool.submit(run,item if run is sized else item['url'])]=(domain,item)
    if not pending:
     if not delayed or count>=budget or delayed[0][0]>=deadline:break

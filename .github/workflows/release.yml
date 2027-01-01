@@ -40,7 +40,7 @@ jobs:
         echo "due=$due" >> "$GITHUB_OUTPUT"
     - name: Install dependencies
       if: steps.window.outputs.due == 'true'
-      run: python3 -m pip install -q requests==2.32.5 beautifulsoup4==4.14.3 lxml==6.0.2
+      run: python3 -m pip install -q requests==2.32.5 beautifulsoup4==4.14.3 lxml==6.0.2 pypdf==6.19.0
     - name: Run checks
       if: steps.window.outputs.due == 'true'
       run: python3 -m unittest discover

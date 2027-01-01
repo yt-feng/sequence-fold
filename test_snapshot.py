@@ -121,3 +121,67 @@ class TestDocumentLimits(unittest.TestCase):
   self.assertEqual(results,[(403,b''),(200,b'0'*64),(200,b'text')])
   self.assertEqual([call.kwargs.get('digest_only') for call in get.call_args_list],[None,True,False])
   self.assertEqual(get.call_args_list[0].args[1],540000)
+
+class TestSelectedPages(unittest.TestCase):
+ def document(self):
+  from io import BytesIO
+  from pypdf import PdfWriter
+  from pypdf.generic import NameObject as N,DictionaryObject as D,DecodedStreamObject
+  doc=PdfWriter()
+  face=D({N('/Type'):N('/Font'),N('/Subtype'):N('/Type1'),N('/BaseFont'):N('/Helvetica')})
+  for label in ['One','Two','Three']:
+   page=doc.add_blank_page(600,600)
+   page[N('/Resources')]=D({N('/Font'):D({N('/FontA'):face})})
+   stream=DecodedStreamObject()
+   stream.set_data(('BT /FontA 12 Tf 50 500 Td ('+label+') Tj ET').encode())
+   page.replace_contents(stream)
+  out=BytesIO()
+  doc.write(out)
+  return out.getvalue()
+ def test_text_output(self):
+  import hashlib,json
+  from snapshot import page_text
+  data=self.document()
+  code,body=page_text(data,[3,1,1,5])
+  self.assertEqual(code,200)
+  expected=dict(count=3,pages=[[1,'One'],[3,'Three']],sha256=hashlib.sha256(data).hexdigest())
+  self.assertEqual(json.loads(body),expected)
+  self.assertEqual(page_text(b'broken',[1]),(415,b''))
+  self.assertEqual(page_text(b'%PDF-broken',[1]),(422,b''))
+ def test_invalid_input(self):
+  from snapshot import selection,pdf_limit
+  self.assertEqual(selection([512,1,3,3]),(1,3,512))
+  for v in [None,False,[False],[0],['1'],[1.1],[-1],[513],list(range(1,42)),[],{},'123']:
+   self.assertEqual(selection(v),())
+  self.assertEqual(pdf_limit(None),3000000)
+  self.assertEqual(pdf_limit(99999999),32000000)
+ @patch('snapshot.allowed',return_value=True)
+ @patch('snapshot.requests.get')
+ def test_require_origin_and_mime(self,get,allowed):
+  from snapshot import retrieve
+  response=get.return_value.__enter__.return_value
+  response.is_redirect=False
+  response.status_code=200
+  response.headers={'content-type':'application/pdf'}
+  response.iter_content.return_value=[b'%P',b'DF-body']
+  u='https://example.org/item'
+  self.assertEqual(retrieve(u,6,pdf_pages=[1]),(u,413,b''))
+  self.assertEqual(retrieve(u,10,pdf_pages=[1],digest_only=True),(u,415,b''))
+  response.iter_content.return_value=[b'<body>']
+  self.assertEqual(retrieve(u,20,pdf_pages=[1]),(u,415,b''))
+  response.headers={'content-type':'text/html'}
+  self.assertEqual(retrieve(u,20,pdf_pages=[1]),(u,415,b''))
+  response.is_redirect=True
+  self.assertEqual(retrieve(u,20,pdf_pages=[1]),(u,310,b''))
+ @patch('snapshot.retrieve')
+ def test_paced_page_jobs(self,get):
+  u='https://example.org'
+  get.side_effect=[(u+'/robots.txt',200,b'User-agent: *\nDisallow: /deny'),(u+'/d',200,b'json')]
+  jobs=[dict(url=u+'/deny',pdf_pages=[1]),dict(url=u+'/a',pdf_pages=[]),
+        dict(url=u+'/b',pdf_pages=[1],digest_only=True),dict(url=u+'/c',pdf_pages=None),
+        dict(url=u+'/d',pdf_pages=[2],max_bytes=22000000)]
+  got=[]
+  collect(jobs,lambda task,url,status,body:got.append(status),Client(pace=0))
+  self.assertEqual(got,[403,415,415,415,200])
+  self.assertEqual(get.call_args.kwargs['pdf_pages'],[2])
+  self.assertEqual(get.call_args.args[1],22000000)
